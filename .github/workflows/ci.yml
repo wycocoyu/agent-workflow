@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run public-repo hygiene & secret audit
+        run: python3 scripts/audit-secrets.py
+      - name: Validate installer dry-run
+        run: python3 scripts/install.py --target all --dry-run
+      - name: Run unit tests
+        run: |
+          python3 -m unittest \
+            hooks/test_prove_it_works.py \
+            hooks/test_browser_guard.py \
+            scripts/test_wt_ctl.py \
+            skills/team-oss-issue-finder/scripts/test_verify_unclaimed_issues.py \
+            skills/team-retro/scripts/test_retro_audit.py \
+            skills/team-retro/scripts/test_lint_diff_guard.py \
+            skills/douyin-video-transcript/scripts/test_pipeline.py -v

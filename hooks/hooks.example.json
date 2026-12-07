@@ -1,0 +1,127 @@
+{
+  "tester-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.gemini/config/hooks/tester-guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.gemini/config/hooks/tester-guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "mcp_agy-fast_fast_apply_edits",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.gemini/config/hooks/tester-guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "call_mcp_tool",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.gemini/config/hooks/tester-guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "browser-guard": {
+    "enabled": false,
+    "PreToolUse": [
+      {
+        "matcher": "invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.gemini/config/hooks/browser-guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "call_mcp_tool",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.gemini/config/hooks/browser-guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "browser",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.gemini/config/hooks/browser-guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "prove-it-works": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ~/.gemini/config/hooks/prove-it-works-pre-invocation.py --event SessionStart",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ~/.gemini/config/hooks/prove-it-works-pre-invocation.py",
+        "timeout": 5
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ~/.gemini/config/hooks/prove-it-works-post-invocation.py",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ~/.gemini/config/hooks/prove-it-works-stop.py",
+        "timeout": 10
+      }
+    ]
+  },
+  "session-naming": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ~/.gemini/config/hooks/session-naming-check.py",
+        "timeout": 3
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ~/.gemini/config/hooks/session-naming-check.py",
+        "timeout": 3
+      }
+    ]
+  }
+}

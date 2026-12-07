@@ -1,0 +1,10 @@
+interface:
+  display_name: "I Have ADHD"
+  short_description: "Action-first output for ADHD readers"
+  default_prompt: "Use $i-have-adhd to make this response action-first and easy to execute."
+
+policy:
+  # 保持 true 以确保 Codex 加载本 skill
+  # （实测：本机 28 个 skill 只有它带 false，也只有它不在 Codex 的 Available skills 里）。
+  # 我们把规则写进了 description 靠常驻生效，必须让它进名单，所以改成 true。
+  allow_implicit_invocation: true

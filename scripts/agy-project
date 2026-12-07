@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Manage Antigravity (AGY) projects via native Connect RPC: add, list, delete, fix-branches, and spawn."""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+
+DATA_DIRS = [
+    Path.home() / ".gemini/antigravity",
+    Path.home() / ".gemini/antigravity-cli",
+    Path.home() / ".gemini/antigravity-ide",
+]
+
+
+def discover_active_endpoint():
+    """Discover the active Antigravity language_server port and CSRF token."""
+    try:
+        out = subprocess.check_output(
+            ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-c", "language_"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except subprocess.CalledProcessError:
+        return None, None
+
+    live_pids = set()
+    ports = []
+    for line in out.splitlines():
+        cols = line.split()
+        if len(cols) >= 2 and cols[1].isdigit():
+            live_pids.add(int(cols[1]))
+        m = re.search(r":(\d+)\s+\(LISTEN\)", line)
+        if m:
+            p = int(m.group(1))
+            if p not in ports:
+                ports.append(p)
+    ports.sort()
+    live_ports = set(ports)
+
+    for d in DATA_DIRS:
+        daemon_dir = d / "daemon"
+        if not daemon_dir.is_dir():
+            continue
+        for f in sorted(daemon_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+            try:
+                cfg = json.loads(f.read_text(encoding="utf-8", errors="ignore"))
+            except Exception:
+                continue
+            token = cfg.get("csrfToken")
+            port = cfg.get("httpPort")
+            pid = cfg.get("pid")
+            if not isinstance(token, str) or not token or not isinstance(port, int) or port not in live_ports:
+                continue
+            if live_pids and (not isinstance(pid, int) or pid not in live_pids):
+                continue
+            return port, token
+
+    for p in ports:
+        try:
+            html = urllib.request.urlopen(f"http://127.0.0.1:{p}/", timeout=1).read().decode("utf-8", "ignore")
+            m = re.search(r'"csrfToken"\s*:\s*"([^"]+)"', html)
+            if m:
+                return p, m.group(1)
+        except Exception:
+            pass
+    return None, None
+
+
+def call_rpc(port, token, method, payload):
+    """Execute a Connect RPC against LanguageServerService."""
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/{method}",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-codeium-csrf-token": token},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def get_all_projects(port, token):
+    """Fetch all registered projects with details."""
+    res = call_rpc(port, token, "ListProjects", {})
+    pids = res.get("projectIds", [])
+    projects = []
+    for pid in pids:
+        try:
+            p_res = call_rpc(port, token, "ReadProject", {"id": pid})
+            proj = p_res.get("project")
+            if proj:
+                projects.append(proj)
+        except Exception:
+            pass
+    return projects
+
+
+def normalize_uri_path(uri):
+    """Convert file:// URI to normalized local path."""
+    if not uri or not uri.startswith("file://"):
+        return uri
+    parsed = urllib.parse.urlparse(uri)
+    return os.path.realpath(urllib.parse.unquote(parsed.path))
+
+
+def get_project_folder_paths(proj):
+    """Extract all local filesystem paths bound to a project."""
+    paths = []
+    resources = proj.get("projectResources", {}).get("resources", []) or []
+    for r in resources:
+        if "gitFolder" in r and "folderUri" in r["gitFolder"]:
+            paths.append(normalize_uri_path(r["gitFolder"]["folderUri"]))
+        elif "folderUri" in r:
+            paths.append(normalize_uri_path(r["folderUri"]))
+    return paths
+
+
+def resolve_canonical_default_branch(repo_path: str) -> str:
+    """Always resolve canonical main/master branch, never a checked-out feature branch."""
+    for rem in ("upstream", "origin"):
+        try:
+            sym = subprocess.check_output(
+                ["git", "-C", repo_path, "symbolic-ref", "--quiet", "--short", f"refs/remotes/{rem}/HEAD"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            if sym and "/" in sym:
+                return sym.split("/", 1)[1]
+        except Exception:
+            pass
+        for cand in ("main", "master"):
+            rc = subprocess.run(
+                ["git", "-C", repo_path, "rev-parse", "--verify", "--quiet", f"refs/remotes/{rem}/{cand}^{{commit}}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode
+            if rc == 0:
+                return cand
+    for cand in ("main", "master"):
+        rc = subprocess.run(
+            ["git", "-C", repo_path, "rev-parse", "--verify", "--quiet", f"refs/heads/{cand}^{{commit}}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode
+        if rc == 0:
+            return cand
+    return "main"
+
+
+def cmd_list(args, port, token):
+    projects = get_all_projects(port, token)
+    if not projects:
+        print("No projects registered in Antigravity.")
+        return 0
+
+    print(f"Total {len(projects)} Antigravity project(s):")
+    for p in projects:
+        pid = p.get("id", "")
+        name = p.get("name", "<unnamed>")
+        resources = p.get("projectResources", {}).get("resources", []) or []
+        parts = []
+        for r in resources:
+            if "gitFolder" in r:
+                gf = r["gitFolder"]
+                parts.append(f"{normalize_uri_path(gf.get('folderUri', ''))} [defaultBranch={gf.get('defaultBranch', '?')}]")
+            elif "folderUri" in r:
+                parts.append(normalize_uri_path(r["folderUri"]))
+        path_str = ", ".join(parts) if parts else "<no local folder>"
+        print(f"  • {name} [{pid}] -> {path_str}")
+    return 0
+
+
+def cmd_add(args, port, token):
+    target_path = os.path.realpath(os.path.expanduser(args.path))
+    if not os.path.exists(target_path):
+        print(f"ERROR: path does not exist: {target_path}", file=sys.stderr)
+        return 1
+    if not os.path.isdir(target_path):
+        print(f"ERROR: path is not a directory: {target_path}", file=sys.stderr)
+        return 1
+
+    project_name = args.name or os.path.basename(target_path)
+    is_git = os.path.exists(os.path.join(target_path, ".git"))
+    default_branch = resolve_canonical_default_branch(target_path) if is_git else "main"
+
+    existing_projects = get_all_projects(port, token)
+    for p in existing_projects:
+        paths = get_project_folder_paths(p)
+        if target_path in paths:
+            pid = p.get("id")
+            pname = p.get("name")
+            print(f"ALREADY_EXISTS: project '{pname}' [{pid}] already bound to {target_path}")
+            if args.spawn:
+                return spawn_convo(pid, target_path, args)
+            return 0
+
+    new_id = str(uuid.uuid4())
+    folder_uri = f"file://{target_path}"
+    resource_item = (
+        {"gitFolder": {"folderUri": folder_uri, "defaultBranch": default_branch}}
+        if is_git
+        else {"folderUri": folder_uri}
+    )
+    payload = {
+        "project": {
+            "id": new_id,
+            "name": project_name,
+            "projectResources": {"resources": [resource_item]},
+            "isWorkspaceOnly": False,
+            "settings": {},
+        }
+    }
+    call_rpc(port, token, "CreateProject", payload)
+    print(f"SUCCESS: registered project '{project_name}' [{new_id}] -> {target_path} (defaultBranch={default_branch})")
+    if args.spawn:
+        return spawn_convo(new_id, target_path, args)
+    return 0
+
+
+def spawn_convo(project_id, target_path, args):
+    spawn_bin = os.path.expanduser("~/.gemini/bin/agy-spawn")
+    if not os.path.exists(spawn_bin):
+        print(f"WARNING: agy-spawn binary not found at {spawn_bin}", file=sys.stderr)
+        return 0
+    prompt = args.prompt or f"Let's start working on project {os.path.basename(target_path)}."
+    cmd = [spawn_bin, "--workspace", target_path, "--prompt", prompt]
+    if getattr(args, "no_worktree", False):
+        cmd.append("--no-worktree")
+    if args.title:
+        cmd.extend(["--title", args.title])
+    print(f"Spawning GUI conversation for workspace {target_path}...")
+    return subprocess.run(cmd).returncode
+
+
+def cmd_delete(args, port, token):
+    target = args.id_or_name
+    for p in get_all_projects(port, token):
+        if p.get("id") == target or p.get("name") == target:
+            call_rpc(port, token, "DeleteProject", {"id": p.get("id")})
+            print(f"SUCCESS: deleted project '{p.get('name')}' [{p.get('id')}]")
+            return 0
+    print(f"ERROR: project matching '{target}' not found", file=sys.stderr)
+    return 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Antigravity Project Management CLI")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    subparsers.add_parser("list", help="List all registered Antigravity projects and their defaultBranch")
+
+    add_parser = subparsers.add_parser("add", help="Register a directory as an Antigravity project")
+    add_parser.add_argument("path", help="Directory path to register")
+    add_parser.add_argument("--name", "-n", help="Display name for the project")
+    add_parser.add_argument("--spawn", "-s", action="store_true", help="Spawn a new Antigravity GUI conversation immediately")
+    add_parser.add_argument("--no-worktree", action="store_true", help="Do not create a worktree when spawning")
+    add_parser.add_argument("--prompt", "-p", help="Initial prompt when spawning conversation")
+    add_parser.add_argument("--title", "-t", help="Title for the spawned conversation")
+
+    del_parser = subparsers.add_parser("delete", help="Delete a project by ID or name")
+    del_parser.add_argument("id_or_name", help="Project ID or name to delete")
+
+    args = parser.parse_args()
+    port, token = discover_active_endpoint()
+    if not port or not token:
+        print("ERROR: could not discover active Antigravity language_server endpoint", file=sys.stderr)
+        sys.exit(1)
+
+    if args.command == "list":
+        sys.exit(cmd_list(args, port, token))
+    if args.command == "add":
+        sys.exit(cmd_add(args, port, token))
+    if args.command == "delete":
+        sys.exit(cmd_delete(args, port, token))
+
+
+if __name__ == "__main__":
+    main()

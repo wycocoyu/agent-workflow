@@ -1,0 +1,654 @@
+#!/usr/bin/env python3
+"""Deterministic Git Worktree Lifecycle Controller (new / audit / park / resume).
+
+Solves two problems simultaneously:
+1. Every new coding session starts in a clean worktree branched off latest canonical
+   upstream/origin main (never stacking onto an unmerged feature/PR branch).
+2. Long-lived open PRs waiting on maintainers can be safely 'parked' (removing the
+   bulky local worktree folder once clean & pushed, while keeping the remote branch
+   and GitHub PR intact) and 'resumed' in 1 second when review feedback arrives.
+"""
+from __future__ import annotations
+import argparse
+import dataclasses
+import datetime as dt
+import functools
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+
+DEFAULT_ENV_FILES = (".env", ".env.local", ".env.development", ".env.development.local")
+
+
+def _is_gitignored(repo: Path, rel_path: str) -> bool:
+    return _run(["git", "check-ignore", "-q", "--", rel_path], cwd=repo).returncode == 0
+
+
+def _collect_worktreeinclude_paths(main_wt: Path) -> list[str]:
+    inc = main_wt / ".worktreeinclude"
+    if not inc.is_file():
+        return []
+    out: list[str] = []
+    for raw in inc.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith("/"):
+            continue
+        norm = Path(line)
+        if ".." in norm.parts:
+            continue
+        out.append(str(norm))
+    return out
+
+
+def _copy_cow_or_regular(src: Path, dst: Path, cow_only: bool = False) -> bool:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "darwin":
+        cmd = ["cp", "-Rc", str(src), str(dst)] if src.is_dir() else ["cp", "-c", str(src), str(dst)]
+        if _run(cmd, timeout=30).returncode == 0:
+            return True
+        if cow_only:
+            return False
+    if cow_only:
+        return False
+    if src.is_file():
+        shutil.copy2(src, dst)
+        return True
+    return False
+
+
+def hydrate_worktree(main_wt: Path, wt_dir: Path) -> list[str]:
+    """Hydrate gitignored .env*/.worktreeinclude files and macOS APFS CoW node_modules without dirtying git status."""
+    hydrated: list[str] = []
+    candidates: list[tuple[str, bool]] = [(name, False) for name in DEFAULT_ENV_FILES]
+    for rel in _collect_worktreeinclude_paths(main_wt):
+        candidates.append((rel, False))
+    candidates.append(("node_modules", True))
+
+    seen: set[str] = set()
+    for rel, cow_only in candidates:
+        if rel in seen:
+            continue
+        seen.add(rel)
+        src = main_wt / rel
+        dst = wt_dir / rel
+        if not src.exists() or dst.exists():
+            continue
+        if not _is_gitignored(main_wt, rel):
+            continue
+        if _copy_cow_or_regular(src, dst, cow_only=cow_only):
+            hydrated.append(rel)
+    return hydrated
+
+
+@dataclasses.dataclass(frozen=True)
+class WorktreeRecord:
+    repo: str
+    path: str
+    branch: str
+    size: str
+    age_days: int
+    idle_hours: int
+    merged: bool
+    dirty: str
+    remote_state: str
+    pr_label: str
+    bucket: str
+
+
+def _run(cmd: list[str], cwd: Path | None = None, timeout: int = 15) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def find_main_worktree(repo_hint: Path) -> Path:
+    res = _run(["git", "worktree", "list", "--porcelain"], cwd=repo_hint)
+    if res.returncode != 0:
+        raise RuntimeError(f"not a git repository: {repo_hint}")
+    for line in res.stdout.splitlines():
+        if line.startswith("worktree "):
+            return Path(line.split(" ", 1)[1].strip()).resolve()
+    raise RuntimeError(f"could not determine main worktree for: {repo_hint}")
+
+
+def list_remotes(main_wt: Path) -> list[str]:
+    res = _run(["git", "remote"], cwd=main_wt)
+    return [r.strip() for r in res.stdout.splitlines() if r.strip()] if res.returncode == 0 else []
+
+
+def resolve_canonical_base(main_wt: Path, explicit_base: str = "") -> tuple[str, str, str]:
+    """Return (base_ref, remote_name, branch_name). remote_name is '' for local-only repos."""
+    if explicit_base:
+        if "/" in explicit_base:
+            rem, br = explicit_base.split("/", 1)
+            if rem in list_remotes(main_wt):
+                return explicit_base, rem, br
+        return explicit_base, "", explicit_base
+
+    remotes = list_remotes(main_wt)
+    ordered_remotes = [r for r in ("upstream", "origin") if r in remotes]
+    for rem in ordered_remotes:
+        sym = _run(["git", "symbolic-ref", "--quiet", "--short", f"refs/remotes/{rem}/HEAD"], cwd=main_wt)
+        if sym.returncode == 0 and sym.stdout.strip():
+            ref = sym.stdout.strip()
+            _, br = ref.split("/", 1)
+            return ref, rem, br
+        for br in ("main", "master"):
+            chk = _run(["git", "rev-parse", "--verify", "--quiet", f"refs/remotes/{rem}/{br}^{{commit}}"], cwd=main_wt)
+            if chk.returncode == 0:
+                return f"{rem}/{br}", rem, br
+
+    for br in ("main", "master"):
+        chk = _run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{br}^{{commit}}"], cwd=main_wt)
+        if chk.returncode == 0:
+            return br, "", br
+    raise RuntimeError(f"no canonical main/master base ref found in {main_wt}")
+
+
+def _sanitize_slug(name: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", name.strip().strip("/"))
+    return slug.strip("-") or "work"
+
+
+def worktree_container_dir(main_wt: Path) -> Path:
+    return main_wt.parent / f"{main_wt.name}.worktrees"
+
+
+def create_fresh_worktree(repo_hint: Path, branch_or_slug: str, explicit_base: str = "") -> dict[str, str]:
+    return _provision_worktree(repo_hint, branch_or_slug, explicit_base=explicit_base, fetch_remote=True)
+
+
+def create_fresh_worktree_offline(repo_hint: Path, branch_or_slug: str, explicit_base: str = "") -> dict[str, str]:
+    return _provision_worktree(repo_hint, branch_or_slug, explicit_base=explicit_base, fetch_remote=False)
+
+
+def _provision_worktree(repo_hint: Path, branch_or_slug: str, explicit_base: str, fetch_remote: bool) -> dict[str, str]:
+    main_wt = find_main_worktree(repo_hint)
+    exempt = {x.strip() for x in os.environ.get("AGENT_WORKFLOW_EXEMPT_REPOS", "agent-workflow").split(",") if x.strip()}
+    if main_wt.name in exempt:
+        raise RuntimeError(f"{main_wt.name} keeps single main branch; worktrees are disabled by AGENT_WORKFLOW_EXEMPT_REPOS")
+
+    base_ref, rem, base_br = resolve_canonical_base(main_wt, explicit_base)
+    if fetch_remote and rem and base_br:
+        _run(
+            ["git", "fetch", rem, f"+refs/heads/{base_br}:refs/remotes/{rem}/{base_br}", "--quiet"],
+            cwd=main_wt,
+            timeout=20,
+        )
+
+    branch = branch_or_slug.strip()
+    existing_wt = _find_worktree_for_branch(main_wt, branch)
+    if existing_wt:
+        return {"worktree": str(existing_wt), "branch": branch, "base": base_ref, "reused": "true"}
+
+    wt_dir = worktree_container_dir(main_wt) / _sanitize_slug(branch)
+    wt_dir.parent.mkdir(parents=True, exist_ok=True)
+
+    has_local = _run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=main_wt).returncode == 0
+    if has_local:
+        cmd = ["git", "worktree", "add", str(wt_dir), branch]
+    else:
+        cmd = ["git", "worktree", "add", "--no-track", "-b", branch, str(wt_dir), base_ref]
+    res = _run(cmd, cwd=main_wt, timeout=30)
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or res.stdout.strip() or "git worktree add failed")
+    resolved_wt = wt_dir.resolve()
+    hydrated = hydrate_worktree(main_wt, resolved_wt)
+    return {
+        "worktree": str(resolved_wt),
+        "branch": branch,
+        "base": base_ref,
+        "reused": "false",
+        "hydrated": ",".join(hydrated),
+    }
+
+
+def _find_worktree_for_branch(main_wt: Path, branch: str) -> Path | None:
+    res = _run(["git", "worktree", "list", "--porcelain"], cwd=main_wt)
+    cur_wt: Path | None = None
+    for line in res.stdout.splitlines():
+        if line.startswith("worktree "):
+            cur_wt = Path(line.split(" ", 1)[1].strip())
+        elif line.startswith("branch ") and cur_wt is not None:
+            ref = line.split(" ", 1)[1].strip()
+            if ref == f"refs/heads/{branch}" and cur_wt.exists():
+                return cur_wt.resolve()
+    return None
+
+
+def _github_slug_from_url(url: str) -> str:
+    m = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$", url.strip())
+    return m.group(1) if m else ""
+
+
+def _fetch_repo_prs(main_wt: Path) -> dict[str, str]:
+    remotes = list_remotes(main_wt)
+    slugs: list[str] = []
+    for rem in ("upstream", "origin"):
+        if rem in remotes:
+            url = _run(["git", "remote", "get-url", rem], cwd=main_wt).stdout.strip()
+            slug = _github_slug_from_url(url)
+            if slug and slug not in slugs:
+                slugs.append(slug)
+    if not slugs:
+        return {}
+
+    pr_map: dict[str, str] = {}
+    for slug in slugs:
+        gh_bin = os.environ.get("WT_CTL_GH_BIN", "gh")
+        res = _run(
+            [gh_bin, "pr", "list", "--repo", slug, "--state", "all", "--limit", "250", "--json", "number,state,headRefName"],
+            cwd=main_wt,
+            timeout=15,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            continue
+        try:
+            items = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            continue
+        for it in items:
+            head_name = it.get("headRefName") or ""
+            num = it.get("number")
+            state = (it.get("state") or "").lower()
+            if head_name and num and state and head_name not in pr_map:
+                pr_map[head_name] = f"#{num}/{state}"
+    return pr_map
+
+
+def _check_remote_push_state(wt: Path, branch: str, head_sha: str, remotes: list[str]) -> str:
+    if not branch:
+        return "detached"
+    ordered = [r for r in ("fork", "origin", "upstream") if r in remotes] + [
+        r for r in remotes if r not in ("fork", "origin", "upstream")
+    ]
+    ahead_best: int | None = None
+    for rem in ordered:
+        ref = f"refs/remotes/{rem}/{branch}"
+        if _run(["git", "show-ref", "--verify", "--quiet", ref], cwd=wt).returncode != 0:
+            continue
+        rem_sha = _run(["git", "rev-parse", ref], cwd=wt).stdout.strip()
+        if rem_sha == head_sha:
+            return f"pushed:{rem}"
+        cnt_out = _run(["git", "rev-list", "--count", f"{ref}..HEAD"], cwd=wt).stdout.strip()
+        if cnt_out.isdigit():
+            cnt = int(cnt_out)
+            if cnt == 0:
+                return f"pushed:{rem}"
+            ahead_best = cnt if ahead_best is None else min(ahead_best, cnt)
+    if ahead_best is not None:
+        return f"ahead:{ahead_best}"
+    return "no-remote"
+
+
+@functools.lru_cache(maxsize=1)
+def _load_recent_transcripts() -> list[tuple[float, str]]:
+    brain = Path.home() / ".gemini/antigravity/brain"
+    if not brain.is_dir():
+        return []
+    cutoff = dt.datetime.now().timestamp() - 5 * 86400
+    entries: list[tuple[float, str]] = []
+    for d in brain.iterdir():
+        tr = d / ".system_generated/logs/transcript.jsonl"
+        try:
+            st = tr.stat()
+        except OSError:
+            continue
+        if st.st_mtime < cutoff:
+            continue
+        try:
+            entries.append((st.st_mtime, tr.read_text(encoding="utf-8", errors="ignore")))
+        except OSError:
+            continue
+    entries.sort(key=lambda item: item[0], reverse=True)
+    return entries
+
+
+def _recent_chat_mtime(wt: Path, scan_chats: bool) -> float:
+    if not scan_chats:
+        return 0.0
+    needle_slash = f"{wt}/"
+    needle_quote = f'{wt}"'
+    for mtime, txt in _load_recent_transcripts():
+        if needle_slash in txt or needle_quote in txt:
+            return mtime
+    return 0.0
+
+
+def audit_repo_worktrees(
+    repo_hint: Path,
+    explicit_base: str = "",
+    idle_hours_threshold: int = 24,
+    scan_chats: bool = True,
+    fetch_prs: bool = True,
+) -> tuple[str, list[WorktreeRecord]]:
+    main_wt = find_main_worktree(repo_hint)
+    base_ref, rem, base_br = resolve_canonical_base(main_wt, explicit_base)
+    if rem and base_br and fetch_prs:
+        _run(["git", "fetch", rem, f"+refs/heads/{base_br}:refs/remotes/{rem}/{base_br}", "--quiet"], cwd=main_wt, timeout=12)
+
+    remotes = list_remotes(main_wt)
+    pr_map = _fetch_repo_prs(main_wt) if fetch_prs else {}
+    porcelain_wt = _run(["git", "worktree", "list", "--porcelain"], cwd=main_wt).stdout.splitlines()
+    wt_paths = [Path(ln.split(" ", 1)[1].strip()) for ln in porcelain_wt if ln.startswith("worktree ")]
+
+    now_ts = dt.datetime.now().timestamp()
+    records: list[WorktreeRecord] = []
+    for wt in wt_paths:
+        if wt.resolve() == main_wt:
+            continue
+        if not wt.exists():
+            records.append(WorktreeRecord(
+                repo=main_wt.name, path=str(wt), branch="-", size="0B",
+                age_days=0, idle_hours=9999, merged=True, dirty="missing",
+                remote_state="-", pr_label="-", bucket="safe-merged",
+            ))
+            continue
+
+        size_res = _run(["du", "-sh", str(wt)], timeout=10)
+        size = size_res.stdout.split()[0] if size_res.returncode == 0 and size_res.stdout.strip() else "?"
+        head_sha = _run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+        head_ts_str = _run(["git", "log", "-1", "--format=%ct", "HEAD"], cwd=wt).stdout.strip()
+        head_ts = float(head_ts_str) if head_ts_str.isdigit() else now_ts
+        age_days = max(0, int((now_ts - head_ts) // 86400))
+
+        chat_ts = _recent_chat_mtime(wt, scan_chats=scan_chats)
+        last_active_ts = max(head_ts, chat_ts)
+        idle_hours = max(0, int((now_ts - last_active_ts) // 3600))
+
+        merged = _run(["git", "merge-base", "--is-ancestor", head_sha, base_ref], cwd=wt).returncode == 0
+        status_lines = [ln for ln in _run(["git", "status", "--porcelain"], cwd=wt).stdout.splitlines() if ln.strip()]
+        if not status_lines:
+            dirty = "clean"
+        else:
+            tracked = sum(1 for ln in status_lines if not ln.startswith("??"))
+            dirty = f"wip:{tracked}" if tracked > 0 else f"scratch:{len(status_lines)}"
+
+        branch = _run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=wt).stdout.strip()
+        remote_state = _check_remote_push_state(wt, branch, head_sha, remotes)
+        pr_label = pr_map.get(branch, "-")
+        pr_merged = pr_label.endswith("/merged")
+        pr_open = pr_label.endswith("/open")
+
+        if dirty != "clean":
+            bucket = "hold-dirty"
+        elif merged or pr_merged:
+            bucket = "safe-merged"
+        elif pr_open and remote_state.startswith("pushed:"):
+            bucket = "parkable-open-pr" if idle_hours >= idle_hours_threshold else "active-open-pr"
+        elif remote_state.startswith("pushed:") and idle_hours >= max(idle_hours_threshold, 72):
+            bucket = "parkable-pushed"
+        else:
+            bucket = "hold-unpushed"
+
+        records.append(WorktreeRecord(
+            repo=main_wt.name,
+            path=str(wt),
+            branch=branch or "DETACHED",
+            size=size,
+            age_days=age_days,
+            idle_hours=idle_hours,
+            merged=merged or pr_merged,
+            dirty=dirty,
+            remote_state=remote_state,
+            pr_label=pr_label,
+            bucket=bucket,
+        ))
+    return base_ref, records
+
+
+def discover_multi_worktree_repos(roots: list[Path] | None = None) -> list[Path]:
+    if roots:
+        scan_roots = roots
+    elif os.environ.get("WT_CTL_SCAN_ROOTS"):
+        scan_roots = [Path(os.path.expanduser(p.strip())) for p in os.environ["WT_CTL_SCAN_ROOTS"].split(":") if p.strip()]
+    else:
+        scan_roots = [Path.home() / "dev", Path.home() / "projects"]
+    seen_main: set[Path] = set()
+    found: list[Path] = []
+    for base in scan_roots:
+        if not base.is_dir():
+            continue
+        for child in sorted(base.iterdir()):
+            if not child.is_dir() or not (child / ".git").exists():
+                continue
+            try:
+                main_wt = find_main_worktree(child)
+            except RuntimeError:
+                continue
+            if main_wt in seen_main:
+                continue
+            seen_main.add(main_wt)
+            wt_lines = [
+                ln for ln in _run(["git", "worktree", "list", "--porcelain"], cwd=main_wt).stdout.splitlines()
+                if ln.startswith("worktree ")
+            ]
+            if len(wt_lines) > 1:
+                found.append(main_wt)
+    return found
+
+
+def select_park_targets(records: list[WorktreeRecord], include_open_prs: bool = True) -> list[WorktreeRecord]:
+    allowed = {"safe-merged"}
+    if include_open_prs:
+        allowed.update({"parkable-open-pr", "parkable-pushed"})
+    return [r for r in records if r.bucket in allowed]
+
+
+def apply_park_targets(main_wt: Path, targets: list[WorktreeRecord]) -> list[tuple[str, bool, str]]:
+    outcomes: list[tuple[str, bool, str]] = []
+    for rec in targets:
+        wt_path = Path(rec.path)
+        if not wt_path.exists():
+            outcomes.append((rec.path, True, "pruned-missing"))
+            continue
+        res = _run(["git", "worktree", "remove", str(wt_path)], cwd=main_wt, timeout=30)
+        if res.returncode == 0:
+            outcomes.append((rec.path, True, f"removed ({rec.bucket}, branch {rec.branch} kept on remote)"))
+        else:
+            outcomes.append((rec.path, False, (res.stderr or res.stdout).strip()))
+    _run(["git", "worktree", "prune"], cwd=main_wt)
+    container = worktree_container_dir(main_wt)
+    if container.is_dir() and not any(container.iterdir()):
+        try:
+            container.rmdir()
+        except OSError:
+            pass
+    return outcomes
+
+
+def resume_worktree(repo_hint: Path, pr_or_branch: str) -> dict[str, str]:
+    main_wt = find_main_worktree(repo_hint)
+    target = pr_or_branch.strip()
+    pr_num = target.lstrip("#") if re.fullmatch(r"#?\d+", target) else ""
+    branch = ""
+
+    remotes = list_remotes(main_wt)
+    if pr_num:
+        for rem in ("upstream", "origin"):
+            if rem not in remotes:
+                continue
+            url = _run(["git", "remote", "get-url", rem], cwd=main_wt).stdout.strip()
+            slug = _github_slug_from_url(url)
+            if not slug:
+                continue
+            res = _run(["gh", "pr", "view", pr_num, "--repo", slug, "--json", "headRefName"], cwd=main_wt)
+            if res.returncode == 0 and res.stdout.strip():
+                try:
+                    branch = json.loads(res.stdout).get("headRefName", "")
+                except json.JSONDecodeError:
+                    branch = ""
+            if branch:
+                _run(["git", "fetch", rem, f"pull/{pr_num}/head:{branch}"], cwd=main_wt, timeout=20)
+                break
+        if not branch:
+            branch = f"pr-{pr_num}"
+            rem_to_use = "upstream" if "upstream" in remotes else ("origin" if "origin" in remotes else "")
+            if not rem_to_use:
+                raise RuntimeError(f"no remote found to fetch PR #{pr_num}")
+            f_res = _run(["git", "fetch", rem_to_use, f"pull/{pr_num}/head:{branch}"], cwd=main_wt, timeout=20)
+            if f_res.returncode != 0:
+                raise RuntimeError(f_res.stderr.strip() or f"failed to fetch PR #{pr_num}")
+    else:
+        branch = target
+        existing = _find_worktree_for_branch(main_wt, branch)
+        if existing:
+            return {"worktree": str(existing), "branch": branch, "reused": "true"}
+        has_local = _run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=main_wt).returncode == 0
+        if not has_local:
+            for rem in ("fork", "origin", "upstream"):
+                if rem in remotes:
+                    f_res = _run(["git", "fetch", rem, f"{branch}:{branch}"], cwd=main_wt, timeout=20)
+                    if f_res.returncode == 0:
+                        has_local = True
+                        break
+            if not has_local:
+                raise RuntimeError(f"branch '{branch}' not found locally or on remotes {remotes}")
+
+    existing = _find_worktree_for_branch(main_wt, branch)
+    if existing:
+        return {"worktree": str(existing), "branch": branch, "reused": "true"}
+
+    wt_dir = worktree_container_dir(main_wt) / _sanitize_slug(branch)
+    wt_dir.parent.mkdir(parents=True, exist_ok=True)
+    res = _run(["git", "worktree", "add", str(wt_dir), branch], cwd=main_wt, timeout=30)
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or "git worktree add failed")
+    resolved_wt = wt_dir.resolve()
+    hydrated = hydrate_worktree(main_wt, resolved_wt)
+    return {"worktree": str(resolved_wt), "branch": branch, "reused": "false", "hydrated": ",".join(hydrated)}
+
+
+def _print_audit_table(base_ref: str, records: list[WorktreeRecord]) -> None:
+    print(f"# base: {base_ref}")
+    print("SIZE\tAGE\tIDLE\tMERGED\tDIRTY\tREMOTE\tPR\tBUCKET\tWORKTREE")
+    for r in records:
+        m_str = "YES" if r.merged else "no"
+        print(
+            f"{r.size}\t{r.age_days}d\t{r.idle_hours}h\t{m_str}\t{r.dirty}\t"
+            f"{r.remote_state}\t{r.pr_label}\t{r.bucket}\t{r.path}"
+        )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Deterministic Git worktree lifecycle manager")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_new = sub.add_parser("new", help="Create a fresh worktree strictly from canonical upstream/origin main")
+    p_new.add_argument("branch", help="New branch name or task slug (e.g. fix/issue-123)")
+    p_new.add_argument("--repo", default=os.getcwd(), help="Target repository path")
+    p_new.add_argument("--base", default="", help="Explicit base ref override")
+    p_new.add_argument("--no-fetch", action="store_true", help="Skip remote fetch before branching")
+    p_new.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_audit = sub.add_parser("audit", help="Read-only worktree audit with dual-remote & parkable-PR detection")
+    p_audit.add_argument("repo_pos", nargs="?", default="", help="Optional repository path")
+    p_audit.add_argument("--repo", default="", help="Target repository path")
+    p_audit.add_argument("--all", action="store_true", help="Scan all multi-worktree repos under ~/dev and ~/projects (or $WT_CTL_SCAN_ROOTS)")
+    p_audit.add_argument("-b", "--base", default="", help="Base ref override")
+    p_audit.add_argument("--idle-hours", type=int, default=24, help="Idle hours before clean pushed open PR becomes parkable")
+    p_audit.add_argument("--skip-chats", action="store_true", help="Skip AGY recent transcript mtime scan")
+    p_audit.add_argument("--no-fetch", action="store_true", help="Skip remote/PR network calls")
+    p_audit.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_park = sub.add_parser("park", help="Safely remove merged or clean+pushed idle PR worktree folders (keeps remote branches/PRs)")
+    p_park.add_argument("--repo", default="", help="Target repository path")
+    p_park.add_argument("--all", action="store_true", help="Target all multi-worktree repos under ~/dev and ~/projects (or $WT_CTL_SCAN_ROOTS)")
+    p_park.add_argument("--idle-hours", type=int, default=24, help="Minimum idle hours for open PR parking (use 0 to park immediately)")
+    p_park.add_argument("--only-merged", action="store_true", help="Only remove merged worktrees; keep open PR worktrees")
+    p_park.add_argument("--no-fetch", action="store_true", help="Skip remote git/PR network calls and use cached local refs")
+    p_park.add_argument("--apply", action="store_true", help="Actually remove worktree folders (default is dry-run preview)")
+
+    p_resume = sub.add_parser("resume", help="Restore a parked PR or branch worktree in 1 second")
+    p_resume.add_argument("target", help="PR number (#123 or 123) or branch name")
+    p_resume.add_argument("--repo", default=os.getcwd(), help="Target repository path")
+    p_resume.add_argument("--json", action="store_true", help="Output JSON")
+
+    args = parser.parse_args(argv)
+    try:
+        if args.cmd == "new":
+            info = (
+                create_fresh_worktree_offline(Path(args.repo), args.branch, explicit_base=args.base)
+                if args.no_fetch
+                else create_fresh_worktree(Path(args.repo), args.branch, explicit_base=args.base)
+            )
+            if args.json:
+                print(json.dumps(info, ensure_ascii=False))
+            else:
+                out_lines = [f"WORKTREE={info['worktree']}", f"BRANCH={info['branch']}", f"BASE={info['base']}", f"REUSED={info['reused']}"]
+                if info.get("hydrated"):
+                    out_lines.append(f"HYDRATED={info['hydrated']}")
+                print("\n".join(out_lines))
+            return 0
+
+        if args.cmd == "audit":
+            repos = discover_multi_worktree_repos() if args.all else [Path(args.repo or args.repo_pos or os.getcwd())]
+            all_rows: list[dict[str, object]] = []
+            for idx, rp in enumerate(repos):
+                base_ref, recs = audit_repo_worktrees(
+                    rp,
+                    explicit_base=args.base,
+                    idle_hours_threshold=args.idle_hours,
+                    scan_chats=not args.skip_chats,
+                    fetch_prs=not args.no_fetch,
+                )
+                if args.json:
+                    all_rows.extend(dataclasses.asdict(r) for r in recs)
+                else:
+                    if idx > 0:
+                        print("---")
+                    if args.all:
+                        print(f"## repo: {rp}")
+                    _print_audit_table(base_ref, recs)
+            if args.json:
+                print(json.dumps(all_rows, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.cmd == "park":
+            repos = discover_multi_worktree_repos() if args.all else [Path(args.repo or os.getcwd())]
+            total_targets = 0
+            for rp in repos:
+                main_wt = find_main_worktree(rp)
+                _, recs = audit_repo_worktrees(main_wt, idle_hours_threshold=args.idle_hours, fetch_prs=not args.no_fetch)
+                targets = select_park_targets(recs, include_open_prs=not args.only_merged)
+                if not targets:
+                    continue
+                total_targets += len(targets)
+                if not args.apply:
+                    for t in targets:
+                        print(f"[DRY-RUN] {t.bucket:16s}  {t.size:6s}  {t.pr_label:12s}  {t.path} (branch: {t.branch})")
+                else:
+                    for path_s, ok, msg in apply_park_targets(main_wt, targets):
+                        status = "OK" if ok else "SKIP/ERR"
+                        print(f"[{status}] {path_s}: {msg}")
+            if total_targets == 0:
+                print("No eligible safe-merged or parkable-open-pr worktrees found.")
+            elif not args.apply:
+                print(f"\nTotal {total_targets} worktree(s) eligible. Re-run with --apply to remove local folders (remote PR branches stay intact).")
+            return 0
+
+        if args.cmd == "resume":
+            info = resume_worktree(Path(args.repo), args.target)
+            if args.json:
+                print(json.dumps(info, ensure_ascii=False))
+            else:
+                print(f"WORKTREE={info['worktree']}\nBRANCH={info['branch']}\nREUSED={info['reused']}")
+            return 0
+    except RuntimeError as exc:
+        print(f"wt-ctl error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

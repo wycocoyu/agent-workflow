@@ -1,0 +1,26 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 $AGENT_WORKFLOW_HOME/rules/session-start.py claude"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^(browser|browser_subagent|mcp__claude-in-chrome.*|mcp__chrome-devtools.*|mcp__playwright.*|mcp__puppeteer.*|Agent|Task|invoke_subagent)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 $AGENT_WORKFLOW_HOME/hooks/browser-guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

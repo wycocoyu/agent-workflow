@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""Spawn a new Antigravity (ATG) GUI conversation via native Connect RPC and optionally wait for completion."""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+DATA_DIRS = [
+    Path.home() / ".gemini/antigravity",
+    Path.home() / ".gemini/antigravity-cli",
+    Path.home() / ".gemini/antigravity-ide",
+]
+
+TERMINAL_STEP_STATUSES = {
+    "CORTEX_STEP_STATUS_DONE",
+    "CORTEX_STEP_STATUS_ERROR",
+    "CORTEX_STEP_STATUS_CANCELLED",
+    "CORTEX_STEP_STATUS_CANCELED",
+}
+
+
+def _discover_candidates():
+    try:
+        out = subprocess.check_output(
+            ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-c", "language_"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except subprocess.CalledProcessError:
+        return []
+
+    live_pids = set()
+    ports = []
+    for line in out.splitlines():
+        cols = line.split()
+        if len(cols) >= 2 and cols[1].isdigit():
+            live_pids.add(int(cols[1]))
+        m = re.search(r":(\d+)\s+\(LISTEN\)", line)
+        if m:
+            p = int(m.group(1))
+            if p not in ports:
+                ports.append(p)
+    ports.sort()
+    live_ports = set(ports)
+
+    candidates = []
+    seen = set()
+    for d in DATA_DIRS:
+        daemon_dir = d / "daemon"
+        if not daemon_dir.is_dir():
+            continue
+        for f in sorted(daemon_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+            try:
+                cfg = json.loads(f.read_text(encoding="utf-8", errors="ignore"))
+            except Exception:
+                continue
+            token = cfg.get("csrfToken")
+            port = cfg.get("httpPort")
+            pid = cfg.get("pid")
+            if not isinstance(token, str) or not token or not isinstance(port, int) or port not in live_ports:
+                continue
+            if live_pids and (not isinstance(pid, int) or pid not in live_pids):
+                continue
+            key = (port, token)
+            if key not in seen:
+                seen.add(key)
+                candidates.append(key)
+
+    daemon_ports = {p for p, _ in candidates}
+    for p in ports:
+        if p in daemon_ports:
+            continue
+        try:
+            html = urllib.request.urlopen(f"http://127.0.0.1:{p}/", timeout=1).read().decode("utf-8", "ignore")
+            m = re.search(r'"csrfToken"\s*:\s*"([^"]+)"', html)
+            if m and (p, m.group(1)) not in seen:
+                seen.add((p, m.group(1)))
+                candidates.append((p, m.group(1)))
+        except Exception:
+            pass
+    return candidates
+
+
+def discover_active_endpoint(from_cid=None):
+    candidates = _discover_candidates()
+    if not candidates:
+        return None, None, None
+
+    if from_cid:
+        for p, token in candidates:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{p}/exa.language_server_pb.LanguageServerService/GetCascadeTrajectory",
+                data=json.dumps({"cascadeId": from_cid}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "x-codeium-csrf-token": token},
+                method="POST",
+            )
+            try:
+                res = json.loads(urllib.request.urlopen(req, timeout=2).read().decode("utf-8"))
+                if res.get("trajectory", {}).get("steps"):
+                    return p, token, res
+            except Exception:
+                pass
+
+    p, token = candidates[0]
+    return p, token, None
+
+
+def call_rpc(port, token, method, payload):
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/{method}",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-codeium-csrf-token": token},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def wait_for_cascade_turn(port, token, cid, timeout_sec=600, poll_interval=2.0):
+    """Poll GetCascadeTrajectory until the conversation finishes its turn and return final response text."""
+    deadline = time.time() + timeout_sec
+    stable_done_ticks = 0
+    last_step_count = -1
+
+    while time.time() < deadline:
+        try:
+            res = call_rpc(port, token, "GetCascadeTrajectory", {"cascadeId": cid})
+            steps = res.get("trajectory", {}).get("steps", [])
+            if len(steps) >= 2:
+                all_terminal = all(s.get("status") in TERMINAL_STEP_STATUSES for s in steps)
+                last_step = steps[-1]
+                pr = last_step.get("plannerResponse")
+                has_final_planner = (
+                    all_terminal
+                    and isinstance(pr, dict)
+                    and not pr.get("toolCalls")
+                    and bool((pr.get("modifiedResponse") or pr.get("response") or "").strip())
+                )
+                if has_final_planner and len(steps) == last_step_count:
+                    stable_done_ticks += 1
+                    if stable_done_ticks >= 2:
+                        text = (pr.get("modifiedResponse") or pr.get("response") or "").strip()
+                        return True, len(steps), text
+                else:
+                    stable_done_ticks = 0
+                last_step_count = len(steps)
+        except Exception:
+            pass
+        time.sleep(poll_interval)
+
+    return False, last_step_count, ""
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Spawn a new Antigravity GUI conversation or wait for completion")
+    parser.add_argument("--prompt", "-p", help="Initial prompt text (required unless --wait-cid is used)")
+    parser.add_argument("--title", "-t", help="Conversation title for agy-rename")
+    parser.add_argument("--workspace", "-w", default=os.getcwd(), help="Workspace path")
+    parser.add_argument(
+        "--worktree",
+        nargs="?",
+        const="AUTO",
+        default="AUTO",
+        help="Provision a fresh main-based git worktree via wt-ctl (default: AUTO for remote-backed code repos; pass a branch name to customize)",
+    )
+    parser.add_argument("--no-worktree", action="store_true", help="Keep --workspace as-is without creating a new git worktree (for read-only Q&A)")
+    parser.add_argument("--from-cid", help="Source conversation ID to inherit settings/configs from")
+    parser.add_argument("--model", "-m", help="Override planModel enum or label (e.g. MODEL_PLACEHOLDER_M405 or 'Claude Sonnet 5.5 (High)')")
+    parser.add_argument("--wait", action="store_true", help="Wait until the spawned conversation completes its turn and print final response")
+    parser.add_argument("--wait-cid", help="Wait for an existing conversation ID to finish its current turn and print final response")
+    parser.add_argument("--timeout", type=int, default=600, help="Timeout in seconds when --wait or --wait-cid is used (default: 600)")
+    args = parser.parse_args()
+
+    if not args.wait_cid and not args.prompt:
+        parser.error("--prompt/-p is required unless --wait-cid is specified")
+
+    port, token, my_traj = discover_active_endpoint(args.from_cid or args.wait_cid)
+    if not port or not token:
+        print("ERROR: could not find active language_server RPC endpoint", file=sys.stderr)
+        sys.exit(1)
+
+    if args.wait_cid:
+        ok, num_steps, text = wait_for_cascade_turn(port, token, args.wait_cid, timeout_sec=args.timeout)
+        if not ok:
+            print(f"TIMEOUT: conversation://{args.wait_cid} did not finish within {args.timeout}s (steps={num_steps})", file=sys.stderr)
+            sys.exit(124)
+        print(f"=== COMPLETED: conversation://{args.wait_cid} (steps={num_steps}) ===")
+        print(text)
+        sys.exit(0)
+
+    user_config = {}
+    project_id = ""
+    if my_traj:
+        steps = my_traj.get("trajectory", {}).get("steps", [])
+        if steps:
+            user_config = steps[0].get("userInput", {}).get("userConfig", {})
+        meta = my_traj.get("trajectory", {}).get("metadata", {})
+        workspaces = meta.get("workspaces", [])
+        if workspaces:
+            project_id = workspaces[0].get("projectId", "")
+
+    if args.model:
+        resolved_model = args.model.strip()
+        if not resolved_model.startswith("MODEL_"):
+            try:
+                status = call_rpc(port, token, "GetUserStatus", {})
+                models = status.get("userStatus", {}).get("cascadeModelConfigData", {}).get("clientModelConfigs", [])
+                q_tokens = [t for t in re.split(r"[\s()_-]+", resolved_model.lower()) if t]
+                for mc in models:
+                    lbl = (mc.get("label") or "").lower()
+                    if all(t in lbl for t in q_tokens):
+                        resolved_model = mc.get("modelOrAlias", {}).get("model", resolved_model)
+                        break
+            except Exception:
+                pass
+        user_config.setdefault("plannerConfig", {})["planModel"] = resolved_model
+        print(f"Using planModel: {resolved_model}")
+    elif not user_config.get("plannerConfig", {}).get("planModel"):
+        try:
+            status = call_rpc(port, token, "GetUserStatus", {})
+            mdata = status.get("userStatus", {}).get("cascadeModelConfigData", {})
+            default_model = mdata.get("defaultOverrideModelConfig", {}).get("modelOrAlias", {}).get("model")
+            if not default_model:
+                models = mdata.get("clientModelConfigs", [])
+                if models:
+                    default_model = models[0].get("modelOrAlias", {}).get("model")
+            if default_model:
+                user_config.setdefault("plannerConfig", {})["planModel"] = default_model
+                print(f"Using default planModel: {default_model}")
+        except Exception:
+            pass
+
+    target_ws = os.path.abspath(os.path.expanduser(args.workspace)) if not args.workspace.startswith("file://") else args.workspace
+    if not args.no_worktree and args.worktree and not target_ws.startswith("file://"):
+        ws_path = Path(target_ws)
+        git_marker = ws_path / ".git"
+        # Auto-provision a clean main-based worktree when pointing at a remote-backed primary code checkout
+        exempt = {x.strip() for x in os.environ.get("AGENT_WORKFLOW_EXEMPT_REPOS", "agent-workflow").split(",") if x.strip()}
+        if git_marker.is_dir() and ws_path.name not in exempt:
+            has_remotes = (git_marker / "refs/remotes").is_dir() and any((git_marker / "refs/remotes").iterdir())
+            if has_remotes or args.worktree != "AUTO":
+                wt_ctl_candidates = [
+                    Path(__file__).resolve().with_name("wt-ctl"),
+                    Path.home() / ".gemini/bin/wt-ctl",
+                ]
+                wt_ctl_bin = next((c for c in wt_ctl_candidates if c.is_file()), None)
+                if wt_ctl_bin is not None:
+                    if args.worktree != "AUTO":
+                        branch_name = args.worktree
+                    else:
+                        stamp = time.strftime("%m%d-%H%M%S")
+                        slug = re.sub(r"[^a-zA-Z0-9-]+", "-", (args.title or "").lower()).strip("-")[:24]
+                        branch_name = f"wt/{stamp}-{slug}" if slug else f"wt/{stamp}"
+                    wt_res = subprocess.run(
+                        [sys.executable, str(wt_ctl_bin), "new", branch_name, "--repo", str(ws_path), "--json"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if wt_res.returncode == 0 and wt_res.stdout.strip():
+                        wt_info = json.loads(wt_res.stdout)
+                        target_ws = wt_info["worktree"]
+                        print(f"Provisioned fresh main-based worktree: {target_ws} (branch={wt_info['branch']}, base={wt_info['base']})")
+                    else:
+                        print(f"WARNING: wt-ctl new failed, falling back to {target_ws}: {wt_res.stderr.strip()}", file=sys.stderr)
+
+    ws_uri = target_ws if target_ws.startswith("file://") else f"file://{target_ws}"
+    start_payload = {
+        "source": "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT",
+        "workspaceUris": [ws_uri],
+    }
+    if project_id:
+        start_payload["projectEnvConfig"] = {"projectId": project_id}
+
+    start_res = call_rpc(port, token, "StartCascade", start_payload)
+    new_cid = start_res.get("cascadeId")
+    if not new_cid:
+        print(f"ERROR: StartCascade failed: {start_res}", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"Created new cascadeId: {new_cid}")
+
+    send_payload = {
+        "cascadeId": new_cid,
+        "items": [{"text": args.prompt}],
+    }
+    if user_config:
+        send_payload["cascadeConfig"] = user_config
+
+    send_res = call_rpc(port, token, "SendUserCascadeMessage", send_payload)
+    print(f"SendUserCascadeMessage response: {send_res}")
+
+    if args.title:
+        rename_bin = os.path.expanduser("~/.gemini/bin/agy-rename")
+        if os.path.exists(rename_bin):
+            subprocess.run([rename_bin, new_cid, args.title], check=False)
+
+    print(f"SUCCESS: conversation://{new_cid}", flush=True)
+
+    if args.wait:
+        ok, num_steps, text = wait_for_cascade_turn(port, token, new_cid, timeout_sec=args.timeout)
+        if not ok:
+            print(f"TIMEOUT: conversation://{new_cid} did not finish within {args.timeout}s (steps={num_steps})", file=sys.stderr)
+            sys.exit(124)
+        print(f"=== COMPLETED: conversation://{new_cid} (steps={num_steps}) ===")
+        print(text)
+
+
+if __name__ == "__main__":
+    main()

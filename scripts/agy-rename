@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Rename an Antigravity (ATG) conversation via native Connect RPC and verify persistence."""
+
+import json
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+TITLE_RE = re.compile(r"^(\d{4}) \| (功能|设计|整改|优化|发布|分析|文档|调试|配置|杂项) \| (.+)$")
+HASH_ISSUE_RE = re.compile(r"#\d+")
+DATA_DIRS = [
+    Path.home() / ".gemini/antigravity",
+    Path.home() / ".gemini/antigravity-cli",
+    Path.home() / ".gemini/antigravity-ide",
+]
+
+
+def usage() -> int:
+    print(
+        'Usage: agy-rename <conversation_id> "<MMDD | 分类 | 主题>"\n'
+        "  分类: 功能|设计|整改|优化|发布|分析|文档|调试|配置|杂项\n"
+        "  主题: <= 31 字符（严禁使用 #数字 / PR#数字）",
+        file=sys.stderr,
+    )
+    return 2
+
+
+def find_data_dir(cid: str) -> Path:
+    for d in DATA_DIRS:
+        if (d / "conversations" / f"{cid}.db").exists() or (d / "brain" / cid).exists():
+            return d
+    return DATA_DIRS[0]
+
+
+def discover_listening() -> tuple[set[int], list[int]]:
+    try:
+        out = subprocess.check_output(
+            ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-c", "language_"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except subprocess.CalledProcessError:
+        return set(), []
+    pids: set[int] = set()
+    ports: list[int] = []
+    for line in out.splitlines():
+        cols = line.split()
+        if len(cols) >= 2 and cols[1].isdigit():
+            pids.add(int(cols[1]))
+        m = re.search(r"127\.0\.0\.1:(\d+)\s+\(LISTEN\)", line)
+        if m:
+            p = int(m.group(1))
+            if p not in ports:
+                ports.append(p)
+    return pids, ports
+
+
+def discover_daemon_endpoints(
+    data_dir: Path, live_pids: set[int], live_ports: set[int]
+) -> list[tuple[int, str]]:
+    seen: set[tuple[int, str]] = set()
+    endpoints: list[tuple[int, str]] = []
+    ordered_dirs = [data_dir] + [d for d in DATA_DIRS if d != data_dir]
+    for d in ordered_dirs:
+        daemon_dir = d / "daemon"
+        if not daemon_dir.is_dir():
+            continue
+        for f in sorted(daemon_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+            try:
+                cfg = json.loads(f.read_text(encoding="utf-8", errors="ignore"))
+            except Exception:
+                continue
+            token = cfg.get("csrfToken")
+            port = cfg.get("httpPort")
+            pid = cfg.get("pid")
+            if not isinstance(token, str) or not token or not isinstance(port, int) or port not in live_ports:
+                continue
+            if live_pids and (not isinstance(pid, int) or pid not in live_pids):
+                continue
+            key = (port, token)
+            if key not in seen:
+                seen.add(key)
+                endpoints.append(key)
+    return endpoints
+
+
+def fetch_html_csrf_token(base: str) -> str | None:
+    html = urllib.request.urlopen(f"{base}/", timeout=2).read().decode(errors="ignore")
+    m = re.search(r"window\.__APP_CONFIG__\s*=\s*(.*?);", html)
+    if not m:
+        return None
+    cfg = json.loads(m.group(1))
+    token = cfg.get("csrfToken")
+    return token if isinstance(token, str) and token else None
+
+
+def call_rename_rpc(port: int, cid: str, title: str, token: str | None = None) -> bool:
+    base = f"http://127.0.0.1:{port}"
+    csrf = token or fetch_html_csrf_token(base)
+    if not csrf:
+        return False
+    body = json.dumps(
+        {
+            "cascadeIds": [cid],
+            "annotations": {"title": title},
+            "mergeAnnotations": True,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base}/exa.language_server_pb.LanguageServerService/UpdateConversationAnnotations",
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "x-codeium-csrf-token": csrf,
+            "Connect-Protocol-Version": "1",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        json.loads(resp.read().decode("utf-8"))
+    return True
+
+
+def verify_persisted(data_dir: Path, cid: str, title: str, timeout_sec: float = 4.0) -> tuple[bool, bool]:
+    deadline = time.time() + timeout_sec
+    db_path = data_dir / "conversation_summaries.db"
+    anno_path = data_dir / "annotations" / f"{cid}.pbtxt"
+    db_ok = False
+    anno_ok = False
+    while time.time() < deadline:
+        if anno_path.exists():
+            text = anno_path.read_text(errors="ignore")
+            anno_ok = title in text
+        if db_path.exists():
+            try:
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                row = conn.execute(
+                    "SELECT title FROM conversation_summaries WHERE conversation_id=?",
+                    (cid,),
+                ).fetchone()
+                conn.close()
+                db_ok = bool(row and row[0] == title)
+            except sqlite3.Error:
+                pass
+        if db_ok and anno_ok:
+            return True, True
+        time.sleep(0.2)
+    return db_ok, anno_ok
+
+
+def main() -> int:
+    if len(sys.argv) != 3:
+        return usage()
+    cid = sys.argv[1].strip()
+    title = sys.argv[2].strip()
+
+    if not UUID_RE.match(cid):
+        print(f"ERROR: invalid conversation_id '{cid}' (expected UUID)", file=sys.stderr)
+        return 2
+
+    m = TITLE_RE.match(title)
+    if not m:
+        print(
+            f"ERROR: invalid title format '{title}' (expected 'MMDD | 分类 | 主题')",
+            file=sys.stderr,
+        )
+        return 2
+
+    topic = m.group(3).strip()
+    if not topic or len(topic) > 31:
+        print(
+            f"ERROR: topic length is {len(topic)} chars (must be 1..31 chars): '{topic}'",
+            file=sys.stderr,
+        )
+        return 2
+    if HASH_ISSUE_RE.search(topic):
+        print(
+            f"ERROR: '#' task numbers (e.g. '#6', 'PR#886') are forbidden in session topic: '{topic}'",
+            file=sys.stderr,
+        )
+        return 2
+
+    live_pids, ports = discover_listening()
+    if not ports:
+        print("ERROR: no listening Antigravity language_server process found", file=sys.stderr)
+        return 1
+
+    data_dir = find_data_dir(cid)
+    daemon_endpoints = discover_daemon_endpoints(data_dir, live_pids, set(ports))
+    tried_ports: set[int] = set()
+    last_err = None
+    called = False
+    for port, token in daemon_endpoints:
+        tried_ports.add(port)
+        try:
+            if call_rename_rpc(port, cid, title, token=token):
+                called = True
+                break
+        except Exception as e:
+            last_err = e
+
+    if not called:
+        for port in ports:
+            if port in tried_ports:
+                continue
+            try:
+                if call_rename_rpc(port, cid, title):
+                    called = True
+                    break
+            except Exception as e:
+                last_err = e
+
+    if not called:
+        print(f"ERROR: failed to call UpdateConversationAnnotations on ports {ports}: {last_err}", file=sys.stderr)
+        return 1
+
+    db_ok, anno_ok = verify_persisted(data_dir, cid, title)
+    if not (db_ok and anno_ok):
+        print(
+            f"ERROR: RPC succeeded but persistence check incomplete (db={db_ok}, pbtxt={anno_ok})",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(f"OK {cid} -> {title} (verified: db + pbtxt)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
